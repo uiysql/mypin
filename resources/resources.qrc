@@ -1,0 +1,23 @@
+<RCC>
+    <qresource prefix="/">
+        <file>icons/app.svg</file>
+        <file>icons/arrow.svg</file>
+        <file>icons/pen.svg</file>
+        <file>icons/highlight.svg</file>
+        <file>icons/rect.svg</file>
+        <file>icons/ellipse.svg</file>
+        <file>icons/text.svg</file>
+        <file>icons/number.svg</file>
+        <file>icons/mosaic.svg</file>
+        <file>icons/eraser.svg</file>
+        <file>icons/undo.svg</file>
+        <file>icons/redo.svg</file>
+        <file>icons/fill.svg</file>
+        <file>icons/copy.svg</file>
+        <file>icons/save.svg</file>
+        <file>icons/pin.svg</file>
+        <file>icons/ocr.svg</file>
+        <file>icons/longshot.svg</file>
+        <file>icons/close.svg</file>
+    </qresource>
+</RCC>

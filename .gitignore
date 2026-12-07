@@ -1,0 +1,25 @@
+# Build output
+build/
+out/
+
+# 运行/测试产物
+.screenshots/
+selftest.log
+*.log
+
+# IDE / editor
+.vscode/
+.idea/
+*.user
+*.suo
+*.swp
+
+# OS
+Thumbs.db
+desktop.ini
+
+# OCR runtime resources are intentionally tracked (re-fetchable from domestic
+# sources, see ocr/README.md):
+#   ocr/onnxruntime/onnxruntime.dll
+#   ocr/onnxruntime/onnxruntime_providers_shared.dll
+#   ocr/models/*.onnx
