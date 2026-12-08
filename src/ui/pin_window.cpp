@@ -297,8 +297,27 @@ void PinWindow::paintEvent(QPaintEvent* event)
 
 void PinWindow::mousePressEvent(QMouseEvent* event)
 {
+    if (event->button() == Qt::MidButton) {
+        // 中键：恢复原始尺寸（100%）与不透明度（100%）
+        setOpacityValue(1.0);
+        setScale(1.0, QCursor::pos());
+        showBadge(QStringLiteral("已恢复原始尺寸与透明度"));
+        event->accept();
+        return;
+    }
     if (event->button() != Qt::LeftButton) {
         QWidget::mousePressEvent(event);
+        return;
+    }
+
+    // 命中窗口边缘 → 拖拽缩放（优先于文字选择与移动）
+    const Qt::Edges edges = resizeEdgeAt(event->pos());
+    if (edges != Qt::Edges()) {
+        m_resizing = true;
+        m_resizeEdges = edges;
+        m_resizeStartPos = event->globalPos();
+        m_resizeStartGeom = geometry();
+        event->accept();
         return;
     }
 
@@ -322,6 +341,12 @@ void PinWindow::mousePressEvent(QMouseEvent* event)
 
 void PinWindow::mouseMoveEvent(QMouseEvent* event)
 {
+    if (m_resizing) {
+        resizeFromDrag(event->globalPos());
+        event->accept();
+        return;
+    }
+
     if (m_selectingText) {
         const int cell = cellIndexAt(event->pos());
         if (cell >= 0)
@@ -338,9 +363,22 @@ void PinWindow::mouseMoveEvent(QMouseEvent* event)
         return;
     }
 
-    // 无按键悬停：命中可选中单元 → 工字形光标，否则箭头（可拖拽窗口）
-    if (!m_ocrWords.isEmpty())
-        setCursor(isOverText(event->pos()) ? Qt::IBeamCursor : Qt::ArrowCursor);
+    // 无按键悬停：边缘 → 缩放光标；命中文字 → 工字形；否则箭头（可拖拽窗口）
+    const Qt::Edges edges = resizeEdgeAt(event->pos());
+    if (edges != Qt::Edges()) {
+        const bool l = edges & Qt::LeftEdge, r = edges & Qt::RightEdge;
+        const bool t = edges & Qt::TopEdge, b = edges & Qt::BottomEdge;
+        if ((l || r) && (t || b))
+            setCursor((l && t) || (r && b) ? Qt::SizeBDiagCursor : Qt::SizeFDiagCursor);
+        else if (l || r)
+            setCursor(Qt::SizeHorCursor);
+        else
+            setCursor(Qt::SizeVerCursor);
+    } else if (!m_ocrWords.isEmpty() && isOverText(event->pos())) {
+        setCursor(Qt::IBeamCursor);
+    } else {
+        setCursor(Qt::ArrowCursor);
+    }
     QWidget::mouseMoveEvent(event);
 }
 
@@ -348,6 +386,15 @@ void PinWindow::mouseReleaseEvent(QMouseEvent* event)
 {
     if (event->button() != Qt::LeftButton) {
         QWidget::mouseReleaseEvent(event);
+        return;
+    }
+
+    if (m_resizing) {
+        m_resizing = false;
+        setCursor(Qt::ArrowCursor);
+        showBadge(QStringLiteral("缩放 %1%").arg(qRound(m_state.scale * 100)));
+        emit changed(this);
+        event->accept();
         return;
     }
 
@@ -662,6 +709,84 @@ QRect PinWindow::imageWidgetRect() const
     const int pad = m_state.shadow ? kShadowPadding : 0;
     return QRect(rect().x() + pad, rect().y() + pad,
                  rect().width() - 2 * pad, rect().height() - 2 * pad);
+}
+
+Qt::Edges PinWindow::resizeEdgeAt(const QPoint& pos) const
+{
+    // 命中带：图像矩形四边向内 8px（含阴影 padding 区域，方便抓取）
+    constexpr int kBand = 8;
+    const QRect ir = imageWidgetRect();
+    Qt::Edges edges;
+    if (pos.x() <= ir.left() + kBand)
+        edges |= Qt::LeftEdge;
+    if (pos.x() >= ir.right() - kBand)
+        edges |= Qt::RightEdge;
+    if (pos.y() <= ir.top() + kBand)
+        edges |= Qt::TopEdge;
+    if (pos.y() >= ir.bottom() - kBand)
+        edges |= Qt::BottomEdge;
+    return edges;
+}
+
+void PinWindow::resizeFromDrag(const QPoint& globalPos)
+{
+    const QPoint delta = globalPos - m_resizeStartPos;
+    const QSize base = logicalImageSize(m_image);
+    const QRect start = m_resizeStartGeom;
+    const qreal startScale = m_state.scale;
+
+    // 等比缩放：把鼠标位移投影到被拖边/角的运动方向上，求最接近鼠标的倍率
+    // （最小二乘）。单边拖拽时即 t = ±dx / W（1:1 跟随）；拖角时为
+    // t = (sx·W·dx + sy·H·dy) / (W²+H²)，角点始终贴着鼠标。
+    // 此前按“变化更大的轴”取倍率，横幅图片拖角时会按 W/H 倍速跑，不跟手。
+    const bool horiz = m_resizeEdges & (Qt::LeftEdge | Qt::RightEdge);
+    const bool vert = m_resizeEdges & (Qt::TopEdge | Qt::BottomEdge);
+    const qreal w = qMax(1, base.width());
+    const qreal h = qMax(1, base.height());
+    const int sx = (m_resizeEdges & Qt::RightEdge) ? 1 : -1;  // 拖右边为正、左边为负
+    const int sy = (m_resizeEdges & Qt::TopEdge) ? -1 : 1;    // 拖下边为正、上边为负
+    qreal t = 0.0, denom = 0.0;
+    if (horiz) {
+        t += sx * w * delta.x();
+        denom += w * w;
+    }
+    if (vert) {
+        t += sy * h * delta.y();
+        denom += h * h;
+    }
+    qreal next = startScale;
+    if (denom > 0.0)
+        next = startScale + t / denom;
+    next = qBound(0.1, next, 8.0);
+
+    // 固定点 = 拖拽边的对边（窗口坐标），保证拖动时对边不动
+    QPoint anchor = start.topLeft();
+    if (m_resizeEdges & Qt::LeftEdge)
+        anchor.setX(start.right());
+    else if (m_resizeEdges & Qt::RightEdge)
+        anchor.setX(start.left());
+    if (m_resizeEdges & Qt::TopEdge)
+        anchor.setY(start.bottom());
+    else if (m_resizeEdges & Qt::BottomEdge)
+        anchor.setY(start.top());
+
+    const qreal ratio = next / startScale;
+    const QSize imageSize(qMax(24, qRound(base.width() * next)),
+                          qMax(24, qRound(base.height() * next)));
+    const int padSize = m_state.shadow ? 2 * kShadowPadding : 0;
+    const QSize windowSize(imageSize.width() + padSize, imageSize.height() + padSize);
+    const QPoint offset = anchor - start.topLeft();
+    QPoint newTopLeft(anchor.x() - qRound(offset.x() * ratio),
+                      anchor.y() - qRound(offset.y() * ratio));
+
+    m_state.scale = next;
+    m_rowsDirty = true;
+    setFixedSize(windowSize);
+    const QRect target = clampToDesktop(QRect(newTopLeft, windowSize));
+    setGeometry(target);
+    const int pad = m_state.shadow ? kShadowPadding : 0;
+    m_state.position = QPoint(target.topLeft().x() + pad, target.topLeft().y() + pad);
+    update();
 }
 
 void PinWindow::setOcrWords(const QVector<OcrWord>& words)

@@ -91,6 +91,10 @@ private:
     void resetImage();
     QRect clampToDesktop(const QRect& rect) const;
 
+    // 边缘拖拽缩放
+    Qt::Edges resizeEdgeAt(const QPoint& pos) const;   // 命中测试：返回命中的边（可为空）
+    void resizeFromDrag(const QPoint& globalPos);      // 拖拽中：按全局坐标更新尺寸
+
     // 坐标映射：图像物理像素 ↔ 窗口物理像素
     QRect imageWidgetRect() const;                          // 图像在窗口内的矩形
     QRectF mapImageRect(const QRect& box) const;            // 图像像素矩形 → 窗口坐标
@@ -111,6 +115,11 @@ private:
     QString m_cachePath;
     QPoint m_dragOffset;
     bool m_dragging = false;
+    // 边缘拖拽缩放状态
+    bool m_resizing = false;
+    Qt::Edges m_resizeEdges = Qt::Edges();
+    QPoint m_resizeStartPos;    // 按下时的全局坐标
+    QRect m_resizeStartGeom;    // 按下时的窗口几何
     QLabel* m_badge = nullptr;
     QTimer* m_badgeTimer = nullptr;
 
