@@ -5,12 +5,14 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
+#include <QPainter>
 #include <QTransform>
 #include <QtGlobal>
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <utility>
 
 #include <windows.h>
 #include <onnxruntime_c_api.h>
@@ -28,6 +30,19 @@ bool checkOrt(const OrtApi* api, OrtStatus* s, const char* ctx, QString& err)
               .arg(QString::fromUtf8(ctx), QString::fromUtf8(msg ? msg : "unknown error"));
     if (api) api->ReleaseStatus(s);
     return false;
+}
+
+// 透明截图铺白底：否则 alpha 被丢弃后透明区域会变成黑色，识别率大幅下降。
+QImage flattenImage(const QImage& image)
+{
+    if (!image.hasAlphaChannel())
+        return image;
+    QImage flattened(image.size(), QImage::Format_RGB32);
+    flattened.fill(Qt::white);
+    QPainter painter(&flattened);
+    painter.drawImage(0, 0, image);
+    painter.end();
+    return flattened;
 }
 
 QStringList dllSearchDirs()
@@ -63,152 +78,189 @@ QString findModelFile(const QString& name)
     return QString();
 }
 
+// 判断两个文字框是否属于同一行文字（或同一文字块的重复检出）。
+// 只按“高度接近 + 垂直中心对齐”合并，避免把字号差异大的文字
+// 或上下相邻的两行并成一个大框，导致识别时整块被压缩而漏字。
+bool boxesShouldMerge(const QRect& a, const QRect& b)
+{
+    const int minH = qMin(a.height(), b.height());
+    const int maxH = qMax(a.height(), b.height());
+    if (minH <= 0)
+        return false;
+
+    // 一个框基本被另一个框包住：同一文字块在不同尺度/分块下的重复检出。
+    const QRect inter = a.intersected(b);
+    const qreal interArea = qreal(inter.width()) * qreal(inter.height());
+    const qreal minArea = qMin(qreal(a.width()) * a.height(),
+                               qreal(b.width()) * b.height());
+    if (minArea > 0.0 && interArea / minArea > 0.7)
+        return true;
+
+    // 字号差异过大不合并，分别送入识别，各自按自身高度归一化。
+    if (qreal(maxH) / qreal(minH) > 1.8)
+        return false;
+
+    const qreal centerDelta = qAbs(qreal(a.center().y()) - qreal(b.center().y()));
+    return centerDelta <= qMax<qreal>(4.0, maxH * 0.35);
+}
+
 } // namespace
 
+void RapidOcrProvider::mergeBoxes(std::vector<DetBox>& boxes)
+{
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (int i = 0; i < static_cast<int>(boxes.size()) && !changed; ++i) {
+            for (int j = i + 1; j < static_cast<int>(boxes.size()); ++j) {
+                if (!boxesShouldMerge(boxes[i].box, boxes[j].box))
+                    continue;
+                boxes[i].box = boxes[i].box.united(boxes[j].box);
+                boxes[i].score = qMax(boxes[i].score, boxes[j].score);
+                boxes.erase(boxes.begin() + j);
+                changed = true;
+                break;
+            }
+        }
+    }
+}
+
 // DB 后处理：从概率图得到文本框（原图坐标）。
-// prob 布局 [H, W]（已去掉 batch/channel 维），对应 det 输入的 1/4 分辨率。
+// prob 布局 [H, W]，可能是 1/4 分辨率或全分辨率，按实际尺寸比映射回原图。
 void RapidOcrProvider::dbPostprocess(const float* prob, int H, int W, int detW, int detH,
                                      int origW, int origH, std::vector<DetBox>& out)
 {
+    Q_UNUSED(detW)
+    Q_UNUSED(detH)
     const float thresh = 0.3f;
     const float boxThresh = 0.5f;
-    const float unclipRatio = 2.0f;
     const int N = H * W;
-    if (N <= 0) return;
+    if (N <= 0 || origW <= 0 || origH <= 0)
+        return;
 
-    std::vector<uint8_t> bitmap(N, 0);
-    for (int i = 0; i < N; ++i)
-        if (prob[i] >= thresh) bitmap[i] = 1;
+    const qreal scaleX = static_cast<qreal>(origW) / W;
+    const qreal scaleY = static_cast<qreal>(origH) / H;
 
-    // 8 邻域连通域
-    std::vector<int> labels(N, -1);
-    std::vector<std::vector<int>> regions;
-    auto idx = [W](int y, int x) { return y * W + x; };
-    std::vector<int> stk;
-    stk.reserve(1024);
+    std::vector<uint8_t> visited(N, 0);
+    std::vector<int> stack;
+    stack.reserve(1024);
+
     for (int y = 0; y < H; ++y) {
         for (int x = 0; x < W; ++x) {
-            const int c = idx(y, x);
-            if (!bitmap[c] || labels[c] >= 0) continue;
-            std::vector<int> comp;
-            stk.clear();
-            stk.push_back(c);
-            labels[c] = static_cast<int>(regions.size());
-            while (!stk.empty()) {
-                const int p = stk.back();
-                stk.pop_back();
-                comp.push_back(p);
-                const int py = p / W, px = p % W;
+            const int start = y * W + x;
+            if (visited[start] || prob[start] < thresh)
+                continue;
+
+            stack.clear();
+            stack.push_back(start);
+            visited[start] = 1;
+
+            int minX = x, maxX = x, minY = y, maxY = y;
+            double sum = 0.0;
+            int count = 0;
+
+            while (!stack.empty()) {
+                const int current = stack.back();
+                stack.pop_back();
+                const int cx = current % W;
+                const int cy = current / W;
+                sum += prob[current];
+                ++count;
+                minX = qMin(minX, cx);
+                maxX = qMax(maxX, cx);
+                minY = qMin(minY, cy);
+                maxY = qMax(maxY, cy);
+
                 for (int dy = -1; dy <= 1; ++dy) {
                     for (int dx = -1; dx <= 1; ++dx) {
-                        if (dy == 0 && dx == 0) continue;
-                        const int ny = py + dy, nx = px + dx;
-                        if (ny < 0 || ny >= H || nx < 0 || nx >= W) continue;
-                        const int q = idx(ny, nx);
-                        if (bitmap[q] && labels[q] < 0) {
-                            labels[q] = labels[c];
-                            stk.push_back(q);
+                        if (dx == 0 && dy == 0)
+                            continue;
+                        const int nx = cx + dx;
+                        const int ny = cy + dy;
+                        if (nx < 0 || ny < 0 || nx >= W || ny >= H)
+                            continue;
+                        const int next = ny * W + nx;
+                        if (!visited[next] && prob[next] >= thresh) {
+                            visited[next] = 1;
+                            stack.push_back(next);
                         }
                     }
                 }
             }
-            regions.push_back(std::move(comp));
+
+            if (count < 4)
+                continue;
+            const float score = static_cast<float>(sum / count);
+            if (score < boxThresh)
+                continue;
+
+            // 与参考实现一致：按连通域尺寸外扩，纵向多留一些边距，
+            // 让同一行被拆开的字符/词块在后续合并时能连成整行。
+            QRect box(minX, minY, maxX - minX + 1, maxY - minY + 1);
+            // 横向多留一点边距，避免行首/行尾的暗色字符（如深灰的 "c"）
+            // 因检测概率偏低落在连通域之外，导致只识别到后面的 "d"。
+            const int padX = qBound(8, box.width() / 3, 48);
+            const int padY = qMax(3, box.height() / 2);
+            box.adjust(-padX, -padY, padX, padY);
+
+            QRect mapped(qRound(box.x() * scaleX), qRound(box.y() * scaleY),
+                         qRound(box.width() * scaleX), qRound(box.height() * scaleY));
+            mapped = mapped.intersected(QRect(0, 0, origW, origH));
+            if (mapped.width() < 2 || mapped.height() < 2)
+                continue;
+
+            out.push_back({ mapped, score });
         }
     }
 
-    // prob 坐标 → det 输入坐标：按 prob 与 det 输入的实际尺寸比缩放
-    // （标准 PP-OCR 导出为 ×4，部分版本输出全分辨率则为 ×1，此处自适应）。
-    const float mapScaleX = W > 0 ? static_cast<float>(detW) / W : 1.0f;
-    const float mapScaleY = H > 0 ? static_cast<float>(detH) / H : 1.0f;
-    // det 输入坐标 → 原图坐标
-    const float sx = detW > 0 ? static_cast<float>(origW) / detW : 1.0f;
-    const float sy = detH > 0 ? static_cast<float>(origH) / detH : 1.0f;
+    std::sort(out.begin(), out.end(), [](const DetBox& a, const DetBox& b) {
+        if (a.box.top() != b.box.top())
+            return a.box.top() < b.box.top();
+        return a.box.left() < b.box.left();
+    });
 
-    for (auto& comp : regions) {
-        if (comp.empty()) continue;
-        double sum = 0.0;
-        int minx = W, miny = H, maxx = -1, maxy = -1;
-        for (int p : comp) {
-            sum += prob[p];
-            const int x = p % W, y = p / W;
-            if (x < minx) minx = x;
-            if (y < miny) miny = y;
-            if (x > maxx) maxx = x;
-            if (y > maxy) maxy = y;
-        }
-        const float avg = static_cast<float>(sum / comp.size());
-        if (avg < boxThresh) continue;
+    // 同一行文字块合并，避免长 URL/命令被空格拆成多段后识别不完整；
+    // 字号差异过大的块保持分离，交给识别阶段各自归一化。
+    mergeBoxes(out);
 
-        // prob 坐标 → det 输入坐标
-        float x0 = minx * mapScaleX, y0 = miny * mapScaleY;
-        float x1 = (maxx + 1) * mapScaleX, y1 = (maxy + 1) * mapScaleY;
-        const float bw = x1 - x0, bh = y1 - y0;
-        if (bw < 1.0f || bh < 1.0f) continue;
-        const float area = bw * bh;
-        const float peri = 2.0f * (bw + bh);
-        const float D = (peri > 0.0f) ? area * unclipRatio / peri : 0.0f;
-        x0 -= D; y0 -= D; x1 += D; y1 += D;
-
-        int rx0 = qBound(0, static_cast<int>(x0 * sx), origW - 1);
-        int ry0 = qBound(0, static_cast<int>(y0 * sy), origH - 1);
-        int rx1 = qBound(0, static_cast<int>(x1 * sx), origW - 1);
-        int ry1 = qBound(0, static_cast<int>(y1 * sy), origH - 1);
-        if (rx1 - rx0 < 4 || ry1 - ry0 < 4) continue;
-        out.push_back({ QRect(rx0, ry0, rx1 - rx0, ry1 - ry0), avg });
-    }
-
-    // 同行合并：垂直重叠超过较小高度 40% 视为同一行。
-    // 不再按水平间隙拆开：拆开的零碎小框识别率差、甚至被丢弃，导致那部分文字
-    // 既识别不到也选不中；框内空白改由 segments（墨水分段）在贴图高亮时跳过。
-    std::vector<RapidOcrProvider::DetBox> merged;
-    for (auto& b : out) {
-        bool placed = false;
-        for (auto& m : merged) {
-            const int yOverlap = qMin(m.box.bottom(), b.box.bottom()) - qMax(m.box.top(), b.box.top());
-            const int minH = qMin(m.box.height(), b.box.height());
-            if (minH > 0 && yOverlap > minH * 0.4) {
-                m.box = m.box.united(b.box);
-                m.score = (m.score + b.score) * 0.5f;
-                placed = true;
-                break;
-            }
-        }
-        if (!placed) merged.push_back(b);
-    }
-    out = std::move(merged);
-
-    // 按阅读顺序：从上到下，同行从左到右
-    std::sort(out.begin(), out.end(), [](const RapidOcrProvider::DetBox& a, const RapidOcrProvider::DetBox& b) {
-        const int ca = a.box.center().y(), cb = b.box.center().y();
-        if (ca != cb) return ca < cb;
-        return a.box.x() < b.box.x();
+    std::sort(out.begin(), out.end(), [](const DetBox& a, const DetBox& b) {
+        if (a.box.top() != b.box.top())
+            return a.box.top() < b.box.top();
+        return a.box.left() < b.box.left();
     });
 }
 
 namespace {
 
-// PP-OCRv4 标准归一化：(x/255 - mean) / std（ImageNet），RGB，NCHW 布局。
-std::vector<float> toNchw(const QImage& rgb, int h, int w)
+// PP-OCRv4 标准归一化：(x/255 - 0.5) / 0.5，RGB，NCHW 布局。
+std::vector<float> toNchw(const QImage& image, int h, int w)
 {
-    static const float mean[3] = { 0.485f, 0.456f, 0.406f };
-    static const float stdv[3] = { 0.229f, 0.224f, 0.225f };
+    // 注意：QImage::scaled(SmoothTransformation) 可能把 RGB888 转成 RGB32，
+    // 这里必须重新统一为 RGB888，否则按 3 字节步长读取 4 字节像素会错位，
+    // 导致检测输入整体损坏、大量文字漏检。
+    const QImage rgb = image.convertToFormat(QImage::Format_RGB888);
     std::vector<float> data(static_cast<size_t>(3) * h * w);
     for (int y = 0; y < h; ++y) {
         const uchar* line = rgb.constScanLine(y);
         for (int x = 0; x < w; ++x) {
             const uchar* p = line + x * 3;
             for (int c = 0; c < 3; ++c)
-                data[c * h * w + y * w + x] = (p[c] / 255.0f - mean[c]) / stdv[c];
+                data[c * h * w + y * w + x] = (p[c] / 255.0f - 0.5f) / 0.5f;
         }
     }
     return data;
 }
 
-// 裁剪图墨水分​析结果：bounds 是文字外接矩形，runs 是若干段连续文字（词）的矩形。
+// 裁剪图墨水分​析结果：bounds 是文字外接矩形，runs 是若干段连续文字（词）的矩形，
+// spaceGaps 是宽度足以判定为空格的空白列区间（裁剪图坐标），mask 为墨水掩码。
 struct InkAnalysis
 {
     QRect bounds;
     QVector<QRect> runs;
+    QVector<QPair<int, int>> spaceGaps;
+    std::vector<uint8_t> mask;
+    int maskWidth = 0;
+    int maskHeight = 0;
 };
 
 // 分析裁剪图中的文字范围：去掉 det 外扩出来的空白，并把大间隙拆成多段，
@@ -250,7 +302,10 @@ InkAnalysis analyzeInk(const QImage& img)
             const int dr = static_cast<int>(line[x * 3]) - bgR;
             const int dg = static_cast<int>(line[x * 3 + 1]) - bgG;
             const int db = static_cast<int>(line[x * 3 + 2]) - bgB;
-            if (dr * dr + dg * dg + db * db < 3600) continue; // 与背景接近 → 空白
+            // 阈值不能太高：终端里命令/提示符常用暗灰色，与深色背景的
+            // 色差较小（如 #303030 vs #1E1E1E）。阈值过大会把这类文字
+            // 当成背景，导致文字能识别却无法被选中。
+            if (dr * dr + dg * dg + db * db < 900) continue; // 与背景接近 → 空白
             mask[static_cast<size_t>(y) * w + x] = 1;
             ++ink;
             if (x < minx) minx = x;
@@ -298,6 +353,117 @@ InkAnalysis analyzeInk(const QImage& img)
         }
         result.runs = mergedRuns;
     }
+
+    // 收集所有内部空白列区间（含字内笔画间隙），供识别后按宽度分布
+    // 区分“字内间隙”和“词间空格”，补回被 rec 模型丢弃的空格。
+    int gapStart = -1;
+    for (int x = minx; x <= maxx; ++x) {
+        bool hasInk = false;
+        for (int y = miny; y <= maxy; ++y) {
+            if (mask[static_cast<size_t>(y) * w + x]) { hasInk = true; break; }
+        }
+        if (!hasInk) {
+            if (gapStart < 0)
+                gapStart = x;
+        } else if (gapStart >= 0) {
+            result.spaceGaps.append(qMakePair(gapStart, x - 1));
+            gapStart = -1;
+        }
+    }
+
+    result.mask = std::move(mask);
+    result.maskWidth = w;
+    result.maskHeight = h;
+    return result;
+}
+
+// 用墨水掩码生成黑字白底图，供彩色/低对比度文字在识别失败时重试。
+QImage binarizeFromMask(const InkAnalysis& ink)
+{
+    if (ink.mask.empty() || ink.maskWidth <= 0 || ink.maskHeight <= 0)
+        return QImage();
+    QImage out(ink.maskWidth, ink.maskHeight, QImage::Format_RGB888);
+    for (int y = 0; y < ink.maskHeight; ++y) {
+        uchar* line = out.scanLine(y);
+        for (int x = 0; x < ink.maskWidth; ++x) {
+            const uchar v = ink.mask[static_cast<size_t>(y) * ink.maskWidth + x] ? 0 : 255;
+            line[x * 3] = v;
+            line[x * 3 + 1] = v;
+            line[x * 3 + 2] = v;
+        }
+    }
+    return out;
+}
+
+// 这些标点前不应有空格（- + = _ 例外，如 "init -b"、"a + b"）。
+bool isNoSpaceBefore(QChar c)
+{
+    static const QString punct = QStringLiteral(
+        ":;,.!?/\\()[]{}<>\"'：，。、；！？（）《》");
+    return punct.contains(c);
+}
+
+// 中文标点后不需要空格（与英文逗号/句号不同）。
+bool isCjkPunctuation(QChar c)
+{
+    static const QString punct = QStringLiteral("：，。、；！？（）《》");
+    return punct.contains(c);
+}
+
+// URL/路径内部不应插入空格。
+bool isTightPunctuation(QChar c)
+{
+    static const QString punct = QStringLiteral(
+        ":;,.!?/\\-_=+()[]{}<>\"'：，。、；！？（）《》");
+    return punct.contains(c);
+}
+
+// 依据空白列区间和识别字符的横向位置补回空格。
+// charX 为每个识别字符在裁剪图中的相对横坐标（0~1）。
+QString restoreSpaces(const QString& text, const QVector<qreal>& charX,
+                      const InkAnalysis& ink, int cropWidth)
+{
+    if (text.isEmpty() || cropWidth <= 0 || charX.size() != text.size())
+        return text;
+    if (ink.spaceGaps.isEmpty())
+        return text;
+
+    // 字内笔画间隙通常只有 1~3px，词间空格明显更宽。用空白宽度中位数
+    // 的倍数作为阈值，避免把字内间隙误判成空格。
+    QVector<int> widths;
+    widths.reserve(ink.spaceGaps.size());
+    for (const auto& gap : ink.spaceGaps)
+        widths.append(gap.second - gap.first + 1);
+    std::sort(widths.begin(), widths.end());
+    const int median = widths.at(widths.size() / 2);
+    const int threshold = qMax(4, qRound(median * 2.5));
+
+    QVector<int> insertAt;
+    for (const auto& gap : ink.spaceGaps) {
+        if (gap.second - gap.first + 1 < threshold)
+            continue;
+        const qreal center = (gap.first + gap.second) * 0.5 / cropWidth;
+        int index = 0;
+        while (index < charX.size() && charX[index] < center)
+            ++index;
+        if (index <= 0 || index >= text.size())
+            continue;
+        const QChar before = text.at(index - 1);
+        const QChar after = text.at(index);
+        if (before == QLatin1Char(' ') || after == QLatin1Char(' '))
+            continue;
+        if (isNoSpaceBefore(after) || isCjkPunctuation(before))
+            continue;
+        // URL/路径内部不在标点旁插空格，避免把 https://a.com 拆开。
+        if (text.contains(QStringLiteral("://")) && isTightPunctuation(before))
+            continue;
+        insertAt.append(index);
+    }
+    std::sort(insertAt.begin(), insertAt.end());
+    insertAt.erase(std::unique(insertAt.begin(), insertAt.end()), insertAt.end());
+    QString result = text;
+    for (int i = insertAt.size() - 1; i >= 0; --i)
+        result.insert(insertAt[i], QLatin1Char(' '));
     return result;
 }
 
@@ -484,7 +650,7 @@ OcrResult RapidOcrProvider::recognize(const QImage& image, const QString& /*lang
         return r;
     }
     QMutexLocker locker(&m_runMutex);
-    const QImage img = image.convertToFormat(QImage::Format_RGB888);
+    const QImage img = flattenImage(image).convertToFormat(QImage::Format_RGB888);
 
     std::vector<DetBox> boxes;
     QString err;
@@ -506,20 +672,37 @@ OcrResult RapidOcrProvider::recognize(const QImage& image, const QString& /*lang
     return r;
 }
 
-bool RapidOcrProvider::runDetect(const QImage& img, std::vector<DetBox>& outBoxes, QString& err)
+bool RapidOcrProvider::detectScaled(const QImage& img, double scale, int maxSide,
+                                    std::vector<DetBox>& outBoxes, QString& err)
 {
-    // det 输入最长边上限。PP-OCR 常用 960，但高分屏截图缩到 960 后小字会丢失，
-    // 这里放宽到 1536 以提高小字召回（模型为全卷积，可接受更大输入）。
-    const int limit = 1536;
+    // det 输入尺寸：最长边限制 maxSide，避免大图过度缩小丢失小字；短边不足 736
+    // 时放大，否则小截图/小字在检测阶段直接漏掉（与参考实现一致）。
     const int w = img.width(), h = img.height();
-    float scale = 1.0f;
-    const int maxSide = qMax(w, h);
-    if (maxSide > limit) scale = static_cast<float>(limit) / maxSide;
-    int rw = qMax(32, ((static_cast<int>(w * scale) + 31) / 32) * 32);
-    int rh = qMax(32, ((static_cast<int>(h * scale) + 31) / 32) * 32);
-    const QImage resized = img.scaled(rw, rh, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-
-    auto data = toNchw(resized, rh, rw);
+    if (w <= 0 || h <= 0) {
+        err = QStringLiteral("图像尺寸无效");
+        return false;
+    }
+    QImage detImage = img;
+    if (scale > 1.001) {
+        detImage = detImage.scaled(qMax(1, qRound(w * scale)),
+                                   qMax(1, qRound(h * scale)),
+                                   Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    }
+    if (qMax(detImage.width(), detImage.height()) > maxSide)
+        detImage = detImage.scaled(maxSide, maxSide, Qt::KeepAspectRatio,
+                                   Qt::SmoothTransformation);
+    const int minSide = qMin(detImage.width(), detImage.height());
+    if (minSide > 0 && minSide < 736) {
+        const qreal ratio = 736.0 / minSide;
+        detImage = detImage.scaled(qRound(detImage.width() * ratio),
+                                   qRound(detImage.height() * ratio),
+                                   Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    }
+    const int rw = qMax(32, ((detImage.width() + 31) / 32) * 32);
+    const int rh = qMax(32, ((detImage.height() + 31) / 32) * 32);
+    if (rw != detImage.width() || rh != detImage.height())
+        detImage = detImage.scaled(rw, rh, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    auto data = toNchw(detImage, rh, rw);
     int64_t shape[] = { 1, 3, rh, rw };
     OrtValue* inVal = nullptr;
     if (!checkOrt(m_api, m_api->CreateTensorWithDataAsOrtValue(
@@ -562,9 +745,98 @@ bool RapidOcrProvider::runDetect(const QImage& img, std::vector<DetBox>& outBoxe
         m_api->ReleaseTensorTypeAndShapeInfo(info);
     }
 
-    dbPostprocess(prob, pH, pW, rw, rh, img.width(), img.height(), outBoxes);
+    dbPostprocess(prob, pH, pW, rw, rh, detImage.width(), detImage.height(), outBoxes);
+
+    // 框坐标从检测输入尺寸映射回原始 img。
+    const qreal backX = qreal(w) / detImage.width();
+    const qreal backY = qreal(h) / detImage.height();
+    for (auto& b : outBoxes) {
+        b.box = QRect(qRound(b.box.x() * backX), qRound(b.box.y() * backY),
+                      qRound(b.box.width() * backX), qRound(b.box.height() * backY));
+    }
 
     for (auto* v : outVals) if (v) m_api->ReleaseValue(v);
+    return true;
+}
+
+bool RapidOcrProvider::runDetect(const QImage& img, std::vector<DetBox>& outBoxes, QString& err)
+{
+    const int w = img.width(), h = img.height();
+    if (w <= 0 || h <= 0) {
+        err = QStringLiteral("图像尺寸无效");
+        return false;
+    }
+    const int longSide = qMax(w, h);
+    const int shortSide = qMin(w, h);
+
+    std::vector<DetBox> all;
+    // 基础检测：整图缩放到长边 2000 以内。
+    if (!detectScaled(img, 1.0, 2000, all, err))
+        return false;
+
+    if (longSide > 2000) {
+        // 大图整图缩放会抹掉小字：追加原生分辨率分块检测，再合并去重。
+        const int tile = 2000;
+        const int step = 1600; // 400px 重叠，避免切断跨块文字
+        const int maxTiles = 24;
+        int tileCount = 0;
+        for (int y = 0; y < h && tileCount < maxTiles; y += step) {
+            const int th = qMin(tile, h - y);
+            if (th < 32)
+                break;
+            for (int x = 0; x < w && tileCount < maxTiles; x += step) {
+                const int tw = qMin(tile, w - x);
+                if (tw < 32)
+                    break;
+                std::vector<DetBox> local;
+                QString tileErr;
+                if (detectScaled(img.copy(QRect(x, y, tw, th)), 1.0, 2000, local, tileErr)) {
+                    for (auto& b : local) {
+                        b.box.translate(x, y);
+                        all.push_back(b);
+                    }
+                } else {
+                    Logger::warn(QStringLiteral("RapidOCR tile detect failed: %1").arg(tileErr));
+                }
+                ++tileCount;
+                if (x + tw >= w)
+                    break;
+            }
+            if (y + th >= h)
+                break;
+        }
+    } else if (shortSide >= 736) {
+        // 中等尺寸图：基础检测是原生分辨率。只有检测到小字（大小混排）时
+        // 才在像素预算内放大再检测一次，补回小字漏检；纯大字号图跳过以省时。
+        bool hasSmallText = all.empty();
+        for (const auto& b : all) {
+            if (b.box.height() <= 28) {
+                hasSmallText = true;
+                break;
+            }
+        }
+        const double pixels = double(w) * h;
+        double scale = hasSmallText ? std::sqrt(6000000.0 / pixels) : 1.0;
+        if (scale > 2.0)
+            scale = 2.0;
+        if (scale >= 1.3) {
+            std::vector<DetBox> detail;
+            QString detailErr;
+            if (detectScaled(img, scale, 5000, detail, detailErr))
+                all.insert(all.end(), detail.begin(), detail.end());
+            else
+                Logger::warn(QStringLiteral("RapidOCR detail detect failed: %1").arg(detailErr));
+        }
+    }
+
+    // 多尺度/分块会重复检出同一文字块，按同一行规则合并。
+    mergeBoxes(all);
+    std::sort(all.begin(), all.end(), [](const DetBox& a, const DetBox& b) {
+        if (a.box.top() != b.box.top())
+            return a.box.top() < b.box.top();
+        return a.box.left() < b.box.left();
+    });
+    outBoxes.swap(all);
     return true;
 }
 
@@ -602,13 +874,20 @@ int RapidOcrProvider::runCls(const QImage& line, QString& err)
     return dir;
 }
 
-QString RapidOcrProvider::runRecOne(const QImage& line, QString& err)
+QString RapidOcrProvider::runRecOne(const QImage& line, QString& err, float* confidence,
+                                    QVector<qreal>* charX)
 {
+    if (confidence)
+        *confidence = 0.0f;
+    if (charX)
+        charX->clear();
     const int h = 48;
     int w = static_cast<int>(std::round(static_cast<double>(line.width()) / line.height() * h));
-    w = qBound(320, w, 2400);
+    // 不能把短词（如标签页里的 "cd"）强行拉伸到 320 宽：那会严重变形字形，
+    // 导致短文字被误识别或识别为空。按真实宽高比缩放，只保留最小可推理宽度。
+    w = qBound(16, w, 2400);
     w = (w / 4) * 4;
-    if (w < 320) w = 320;
+    if (w < 16) w = 16;
 
     const QImage resized = line.scaled(w, h, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
                                .convertToFormat(QImage::Format_RGB888);
@@ -644,6 +923,8 @@ QString RapidOcrProvider::runRecOne(const QImage& line, QString& err)
                     const int C = (dims.size() >= 3) ? static_cast<int>(dims[2]) : m_dict.size();
                     const int dictSize = m_dict.size();
                     int last = -1;
+                    float confSum = 0.0f;
+                    int confCount = 0;
                     for (int t = 0; t < T; ++t) {
                         const float* row = logits + static_cast<size_t>(t) * C;
                         int best = 0;
@@ -652,10 +933,21 @@ QString RapidOcrProvider::runRecOne(const QImage& line, QString& err)
                             if (row[c] > bv) { bv = row[c]; best = c; }
                         }
                         if (best >= dictSize) continue;
-                        if (best != 0 && best != last)
+                        if (best != 0) {
+                            confSum += bv;
+                            ++confCount;
+                        }
+                        if (best != 0 && best != last) {
                             text += m_dict[best];
+                            if (charX)
+                                charX->append(T > 0 ? qreal(t + 0.5) / T : 0.0);
+                        }
                         last = best;
                     }
+                    // 用累计置信度（而非均值）比较方向：错误方向通常只能识别出
+                    // 少量字符，累计值明显更低；正确方向能覆盖整行文字。
+                    if (confidence)
+                        *confidence = confCount > 0 ? confSum : 0.0f;
                 }
             }
         }
@@ -668,7 +960,6 @@ QString RapidOcrProvider::runRecOne(const QImage& line, QString& err)
 bool RapidOcrProvider::runRecognize(const QImage& img, const std::vector<DetBox>& boxes,
                                     OcrResult& result, QString& err)
 {
-    QStringList lines;
     for (const auto& b : boxes) {
         QRect r = b.box.intersected(QRect(0, 0, img.width(), img.height()));
         if (r.width() < 4 || r.height() < 4) continue;
@@ -688,20 +979,115 @@ bool RapidOcrProvider::runRecognize(const QImage& img, const std::vector<DetBox>
         }
 
         QImage line = crop;
-        if (!m_clsInNames.empty()) {
-            if (runCls(line, err) == 1)
-                line = line.transformed(QTransform().rotate(180));
+        // 方向分类模型对小字/特定字体可能误判为 180°。此时同时识别正反两个
+        // 方向，按识别置信度择优，避免整行被错误旋转后识别为空。
+        const bool clsRotated = !m_clsInNames.empty() && runCls(line, err) == 1;
+        float confidence = 0.0f;
+        QVector<qreal> charX;
+        QString text = runRecOne(line, err, &confidence, &charX);
+        bool rotatedChosen = false;
+        if (clsRotated || text.trimmed().isEmpty()) {
+            float rotatedConfidence = 0.0f;
+            const QString rotatedText = runRecOne(
+                line.transformed(QTransform().rotate(180)), err, &rotatedConfidence);
+            if (rotatedConfidence > confidence) {
+                text = rotatedText;
+                confidence = rotatedConfidence;
+                rotatedChosen = true;
+            }
         }
-        const QString text = runRecOne(line, err);
+
+        // 彩色/低对比度文字在原始 RGB 上可能识别失败：用墨水掩码二值化后重试，
+        // 黑字白底可消除颜色与背景干扰。
+        const qreal meanConfidence = text.isEmpty() ? 0.0 : confidence / text.size();
+        if (!rotatedChosen && (text.trimmed().isEmpty() || meanConfidence < 0.55)) {
+            const QImage binary = binarizeFromMask(ink);
+            if (!binary.isNull()) {
+                float binaryConfidence = 0.0f;
+                QVector<qreal> binaryX;
+                const QString binaryText = runRecOne(binary, err, &binaryConfidence, &binaryX);
+                if (binaryConfidence > confidence) {
+                    text = binaryText;
+                    confidence = binaryConfidence;
+                    charX = binaryX;
+                }
+            }
+        }
+
+        // rec 模型经常不输出空格：按墨迹空白列与字符横向位置补回。
+        if (!rotatedChosen)
+            text = restoreSpaces(text, charX, ink, crop.width());
         if (text.trimmed().isEmpty()) continue;
-        lines.append(text);
         OcrWord w;
         w.text = text;
         w.boundingBox = boxRect;
         w.segments = segments;
         result.words.append(w);
     }
-    result.text = lines.join('\n');
+
+    // 按行合并文字块，行内按 x 排序并按间距补空格，避免同一行被拆成多行。
+    struct Line
+    {
+        QVector<int> indices;
+        QRect bounds;
+    };
+    QVector<Line> lines;
+    for (int i = 0; i < result.words.size(); ++i) {
+        const QRect& rect = result.words[i].boundingBox;
+        int bestLine = -1;
+        qreal bestScore = 0.0;
+        for (int l = 0; l < lines.size(); ++l) {
+            const QRect& bounds = lines[l].bounds;
+            const int minHeight = qMin(bounds.height(), rect.height());
+            if (minHeight <= 0)
+                continue;
+            const QRect intersection = bounds.intersected(rect);
+            const qreal overlap = qreal(intersection.height()) / minHeight;
+            const qreal centerDelta = qAbs(bounds.center().y() - rect.center().y());
+            const qreal tolerance = qMax<qreal>(4.0, minHeight * 0.5);
+            if (overlap >= 0.4 || centerDelta <= tolerance) {
+                const qreal score = overlap + (centerDelta <= tolerance ? 0.5 : 0.0);
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestLine = l;
+                }
+            }
+        }
+        if (bestLine >= 0) {
+            lines[bestLine].indices.append(i);
+            lines[bestLine].bounds = lines[bestLine].bounds.united(rect);
+        } else {
+            Line line;
+            line.indices.append(i);
+            line.bounds = rect;
+            lines.append(line);
+        }
+    }
+
+    std::sort(lines.begin(), lines.end(), [](const Line& a, const Line& b) {
+        return a.bounds.top() < b.bounds.top();
+    });
+
+    QStringList textLines;
+    for (Line& line : lines) {
+        std::sort(line.indices.begin(), line.indices.end(), [&result](int a, int b) {
+            return result.words[a].boundingBox.left() < result.words[b].boundingBox.left();
+        });
+        QString text;
+        int previousRight = -1;
+        for (int index : line.indices) {
+            const OcrWord& word = result.words[index];
+            if (previousRight >= 0) {
+                const int gap = word.boundingBox.left() - previousRight;
+                if (gap > qMax(2, qRound(word.boundingBox.height() * 0.6)))
+                    text += QLatin1Char(' ');
+            }
+            text += word.text;
+            previousRight = word.boundingBox.right();
+        }
+        textLines.append(text);
+    }
+    result.text = textLines.join(QLatin1Char('\n'));
     return true;
 }
 
