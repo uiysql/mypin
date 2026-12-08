@@ -33,11 +33,16 @@ bool checkOrt(const OrtApi* api, OrtStatus* s, const char* ctx, QString& err)
 }
 
 // 透明截图铺白底：否则 alpha 被丢弃后透明区域会变成黑色，识别率大幅下降。
+// ★ 必须保留 devicePixelRatio：image.size() 是逻辑尺寸，若按它建新图而不设
+// DPR，整幅图会被缩小 dpr 倍，检出的框坐标随之缩小，回传给贴图后会整体
+// 向左上偏移（HiDPI 下明显错位）。
 QImage flattenImage(const QImage& image)
 {
     if (!image.hasAlphaChannel())
         return image;
+    const qreal dpr = image.devicePixelRatio() > 0 ? image.devicePixelRatio() : 1.0;
     QImage flattened(image.size(), QImage::Format_RGB32);
+    flattened.setDevicePixelRatio(dpr);
     flattened.fill(Qt::white);
     QPainter painter(&flattened);
     painter.drawImage(0, 0, image);
@@ -106,7 +111,7 @@ bool boxesShouldMerge(const QRect& a, const QRect& b)
 
 } // namespace
 
-void RapidOcrProvider::mergeBoxes(std::vector<DetBox>& boxes)
+void RapidOcrProvider::mergeBoxes(std::vector<DetBox>& boxes)  // static：不依赖成员状态
 {
     bool changed = true;
     while (changed) {
@@ -989,7 +994,7 @@ bool RapidOcrProvider::runRecognize(const QImage& img, const std::vector<DetBox>
         if (clsRotated || text.trimmed().isEmpty()) {
             float rotatedConfidence = 0.0f;
             const QString rotatedText = runRecOne(
-                line.transformed(QTransform().rotate(180)), err, &rotatedConfidence);
+                line.transformed(QTransform().rotate(180)), err, &rotatedConfidence, nullptr);
             if (rotatedConfidence > confidence) {
                 text = rotatedText;
                 confidence = rotatedConfidence;

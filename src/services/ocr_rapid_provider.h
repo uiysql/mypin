@@ -5,6 +5,7 @@
 #include <QMutex>
 #include <QImage>
 #include <QRect>
+#include <QVector>
 #include <QString>
 #include <QStringList>
 
@@ -50,11 +51,15 @@ private:
 
     // 推理管线
     struct DetBox { QRect box; float score; };
+    static void mergeBoxes(std::vector<DetBox>& boxes);
+    bool detectScaled(const QImage& img, double scale, int maxSide,
+                      std::vector<DetBox>& outBoxes, QString& err);
     bool runDetect(const QImage& img, std::vector<DetBox>& outBoxes, QString& err);
     bool runRecognize(const QImage& img, const std::vector<DetBox>& boxes,
                       OcrResult& result, QString& err);
     int runCls(const QImage& line, QString& err);       // 返回 0/180 旋转判定（0 或 1）
-    QString runRecOne(const QImage& line, QString& err);
+    QString runRecOne(const QImage& line, QString& err, float* confidence,
+                      QVector<double>* charX);
     static void dbPostprocess(const float* prob, int H, int W, int detW, int detH,
                               int origW, int origH, std::vector<DetBox>& out);
 

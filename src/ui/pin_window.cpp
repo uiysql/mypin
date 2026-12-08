@@ -124,6 +124,10 @@ qreal charWeight(QChar ch)
     return 0.45;
 }
 
+bool cellContains(const QRectF& rect, const QPoint& pos)
+{
+    return rect.adjusted(-1.0, -1.0, 1.0, 1.0).contains(pos);
+}
 // 把 text[from, from+count) 按字符宽度比例铺满 rect。
 void layoutChars(const QString& text, int from, int count, const QRectF& rect,
                  int wordIndex, QVector<TextCell>& out)
@@ -849,6 +853,13 @@ int PinWindow::rowNear(qreal widgetY) const
 int PinWindow::cellIndexAt(const QPoint& widgetPos) const
 {
     ensureRows();
+    for (int r = 0; r < m_rows.size(); ++r) {
+        const QVector<TextCell>& cells = m_rows[r];
+        for (int i = 0; i < cells.size(); ++i) {
+            if (cellContains(cells[i].rect, widgetPos))
+                return m_rowOffsets[r] + i;
+        }
+    }
     const int row = rowNear(widgetPos.y());
     if (row < 0)
         return -1;
@@ -878,21 +889,13 @@ int PinWindow::cellIndexAt(const QPoint& widgetPos) const
 bool PinWindow::isOverText(const QPoint& widgetPos) const
 {
     ensureRows();
-    const int row = rowNear(widgetPos.y());
-    if (row < 0)
-        return false;
-    const QVector<TextCell>& cells = m_rows[row];
-    if (cells.isEmpty())
-        return false;
-    // 行内任意位置（含词间空白）都可起选；行带外留一点容差，
-    // 更远的空白仍用于拖动窗口。
-    qreal height = 0.0;
-    for (const TextCell& c : cells)
-        height = qMax(height, c.rect.height());
-    const qreal slack = qMax<qreal>(8.0, height * 0.5);
-    const qreal left = cells.first().rect.left() - slack;
-    const qreal right = cells.last().rect.right() + slack;
-    return widgetPos.x() >= left && widgetPos.x() <= right;
+    for (const QVector<TextCell>& cells : m_rows) {
+        for (const TextCell& cell : cells){
+            if (cellContains(cell.rect, widgetPos))
+                return true;
+        }
+    }
+    return false;
 }
 
 QString PinWindow::collectLinearSelection(int anchor, int end) const

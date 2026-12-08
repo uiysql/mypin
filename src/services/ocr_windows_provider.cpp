@@ -579,9 +579,13 @@ OcrResult WindowsOcrProvider::recognize(const QImage& image, const QString& lang
     }
 
     // 基础图：把 alpha 通道展平到白底，避免透明背景影响识别。
+    // ★ 保留 devicePixelRatio，否则 HiDPI 下整图会被缩小 dpr 倍，
+    //   bbox 还原回原图坐标时错位（与 RapidOcrProvider::flattenImage 同理）。
     QImage base = image;
     if (base.hasAlphaChannel()) {
+        const qreal dpr = base.devicePixelRatio() > 0 ? base.devicePixelRatio() : 1.0;
         QImage flattened(base.size(), QImage::Format_RGB32);
+        flattened.setDevicePixelRatio(dpr);
         flattened.fill(Qt::white);
         QPainter painter(&flattened);
         painter.drawImage(0, 0, base);
