@@ -74,6 +74,7 @@ add_executable(mypin WIN32 ${MYPIN_SOURCES})
 
 target_include_directories(mypin PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/uia
     ${CMAKE_CURRENT_SOURCE_DIR}/ocr/onnxruntime/include
 )
 
@@ -86,6 +87,7 @@ target_link_libraries(mypin PRIVATE
     user32
     dwmapi
     ole32
+    oleaut32
     shell32
 )
 

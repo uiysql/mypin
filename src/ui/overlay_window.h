@@ -142,9 +142,10 @@ private:
     bool m_mouseInside = false;
     QElapsedTimer m_candidateClock;
 
-    // 智能候选链：从最小 child 到顶层窗口，Tab/滚轮/方向键循环切换
+    // 智能候选链：从最小 UIA 控件/子窗口到顶层窗口，Tab/滚轮/方向键循环切换
     QVector<WindowHit> m_candidates;
     int m_candidateIndex = 0;
+    QPoint m_lastCandidateGlobal; // 上次评估候选的鼠标全局位置（移动时重置回最小候选）
 
     DragMode m_dragMode = DragMode::None;
     QPoint m_dragStart;

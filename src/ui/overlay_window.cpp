@@ -504,6 +504,19 @@ void OverlayWindow::updateCandidate(const QPoint& position, bool force)
     m_candidateClock.restart();
 
     const QPoint global = mapToGlobal(position);
+
+    // 鼠标仍在当前选区矩形内：保持选择稳定，不重算也不重置
+    // （在小控件内移动鼠标微调框选时不变；force 时照常重算）
+    if (!force && m_hasCandidate && m_candidateIndex < m_candidates.size()
+        && m_candidates.at(m_candidateIndex).rect.contains(global))
+        return;
+
+    // 鼠标移动到新位置：默认候选切回包含鼠标的（面积最小的）容器，覆盖 Tab 的手动选择
+    if (global != m_lastCandidateGlobal) {
+        m_lastCandidateGlobal = global;
+        m_candidateIndex = 0;
+    }
+
     const auto candidates = WinWindowQuery::windowCandidates(global);
     if (candidates.isEmpty()) {
         if (m_hasCandidate || !m_candidates.isEmpty()) {

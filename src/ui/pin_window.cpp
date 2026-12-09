@@ -1,7 +1,5 @@
 #include "ui/pin_window.h"
 
-#include "infra/logger.h"
-
 #include <QAction>
 #include <QApplication>
 #include <QClipboard>
@@ -317,6 +315,7 @@ void PinWindow::mousePressEvent(QMouseEvent* event)
         m_resizeEdges = edges;
         m_resizeStartPos = event->globalPos();
         m_resizeStartGeom = geometry();
+        m_resizeStartScale = m_state.scale;
         event->accept();
         return;
     }
@@ -369,7 +368,9 @@ void PinWindow::mouseMoveEvent(QMouseEvent* event)
         const bool l = edges & Qt::LeftEdge, r = edges & Qt::RightEdge;
         const bool t = edges & Qt::TopEdge, b = edges & Qt::BottomEdge;
         if ((l || r) && (t || b))
-            setCursor((l && t) || (r && b) ? Qt::SizeBDiagCursor : Qt::SizeFDiagCursor);
+            // 左上/右下沿 "\" 对角线缩放 → SizeFDiagCursor(IDC_SIZENWSE)；
+            // 右上/左下沿 "/" 对角线缩放 → SizeBDiagCursor(IDC_SIZENESW)。
+            setCursor((l && t) || (r && b) ? Qt::SizeFDiagCursor : Qt::SizeBDiagCursor);
         else if (l || r)
             setCursor(Qt::SizeHorCursor);
         else
@@ -733,7 +734,7 @@ void PinWindow::resizeFromDrag(const QPoint& globalPos)
     const QPoint delta = globalPos - m_resizeStartPos;
     const QSize base = logicalImageSize(m_image);
     const QRect start = m_resizeStartGeom;
-    const qreal startScale = m_state.scale;
+    const qreal startScale = m_resizeStartScale;   // 以按下时的倍率为基准，避免历史位移被重复累加
 
     // 等比缩放：把鼠标位移投影到被拖边/角的运动方向上，求最接近鼠标的倍率
     // （最小二乘）。单边拖拽时即 t = ±dx / W（1:1 跟随）；拖角时为

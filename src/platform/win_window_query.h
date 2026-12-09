@@ -31,7 +31,7 @@ class WinWindowQuery
 public:
     static WindowHit windowAt(const QPoint& globalLogical, bool preferChild = true);
 
-    // 返回候选链：从最精确的子窗口开始，逐步扩大到顶层窗口。
+    // 返回候选链：从最精确的 UIA 控件/子窗口开始，逐步扩大到顶层窗口。
     // 上层可循环切换找到最想要的选区范围。
     static QVector<WindowHit> windowCandidates(const QPoint& globalLogical);
 

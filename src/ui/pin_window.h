@@ -120,6 +120,7 @@ private:
     Qt::Edges m_resizeEdges = Qt::Edges();
     QPoint m_resizeStartPos;    // 按下时的全局坐标
     QRect m_resizeStartGeom;    // 按下时的窗口几何
+    qreal m_resizeStartScale;   // 按下时的缩放倍率（缩放计算基准）
     QLabel* m_badge = nullptr;
     QTimer* m_badgeTimer = nullptr;
 
