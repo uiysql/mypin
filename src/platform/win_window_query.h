@@ -33,7 +33,10 @@ public:
 
     // 返回候选链：从最精确的 UIA 控件/子窗口开始，逐步扩大到顶层窗口。
     // 上层可循环切换找到最想要的选区范围。
-    static QVector<WindowHit> windowCandidates(const QPoint& globalLogical);
+    // budgetMs：整次查询的时间预算；excludeWindow：截图浮层窗口，
+    // 查询期间会临时设置为点击穿透，避免遮挡 UIA 命中测试。
+    static QVector<WindowHit> windowCandidates(const QPoint& globalLogical, int budgetMs = 30,
+                                               quintptr excludeWindow = 0);
 
     static QRect activeWindowRect();
 };

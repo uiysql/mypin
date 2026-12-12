@@ -89,8 +89,10 @@ PinWindow* PinManager::createPin(const QImage& image, const QPoint& topLeft)
 
     auto* pin = new PinWindow(image, state);
     const QString path = newImagePath();
-    if (image.save(path, "PNG"))
+    if (image.save(path, "PNG")) {
         pin->setCachePath(path);
+        pin->markCacheSaved();  // 缓存已与图像一致，避免 persist 时重复整图编码
+    }
 
     attach(pin, true);
     scheduleSave();
@@ -232,9 +234,12 @@ void PinManager::persist()
             path = newImagePath();
             pin->setCachePath(path);
         }
-        // 内容可能被旋转/灰度处理过，持久化时刷新缓存图像。
-        if (!pin->image().isNull())
-            pin->image().save(path, "PNG");
+        // 只有图像内容真的变了（旋转/翻转/灰度）才重新编码缓存：
+        // 整图 PNG 编码在主线程要做 100ms+，每次拖动都做会直接卡住界面。
+        if (pin->cacheDirty() && !pin->image().isNull()) {
+            if (pin->image().save(path, "PNG"))
+                pin->markCacheSaved();
+        }
 
         QJsonObject item;
         item.insert(QStringLiteral("image"), QFileInfo(path).fileName());

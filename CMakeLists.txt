@@ -88,6 +88,7 @@ target_link_libraries(mypin PRIVATE
     dwmapi
     ole32
     oleaut32
+    oleacc
     shell32
 )
 

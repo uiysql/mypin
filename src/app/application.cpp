@@ -27,6 +27,7 @@
 #include <QClipboard>
 #include <QDateTime>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -43,6 +44,7 @@
 #include <QStandardPaths>
 #include <QSystemTrayIcon>
 #include <QTextStream>
+#include <QTimer>
 #include <QUrl>
 
 #include <functional>
@@ -122,6 +124,22 @@ Application::~Application()
 
 void Application::start()
 {
+    // 临时诊断：UI 线程卡顿监控（间隔 >60ms 时记录），用于定位拖动掉帧
+    {
+        auto* stallClock = new QElapsedTimer;
+        stallClock->start();
+        auto* watchdog = new QTimer(this);
+        watchdog->setTimerType(Qt::PreciseTimer);
+        watchdog->setInterval(10);
+        connect(watchdog, &QTimer::timeout, this, [stallClock]() {
+            const qint64 elapsed = stallClock->elapsed();
+            stallClock->restart();
+            if (elapsed > 60)
+                Logger::info(QStringLiteral("ui-stall: %1ms").arg(elapsed));
+        });
+        watchdog->start();
+    }
+
     m_config->load();
     {
         const QString engine = m_config->getString(cfg::kOcrProvider, QStringLiteral("rapidocr"));

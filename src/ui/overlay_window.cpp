@@ -26,6 +26,7 @@
 #include <QSignalBlocker>
 #include <QShowEvent>
 #include <QSpinBox>
+#include <QTimer>
 #include <QToolButton>
 #include <QToolTip>
 #include <QWheelEvent>
@@ -69,6 +70,12 @@ OverlayWindow::OverlayWindow(const CaptureSnapshot& snapshot, Config* config, QW
     });
 
     m_candidateClock.start();
+
+    m_candidateTimer = new QTimer(this);
+    m_candidateTimer->setSingleShot(true);
+    connect(m_candidateTimer, &QTimer::timeout, this, [this]() {
+        updateCandidate(m_mousePos, false, 50);
+    });
 }
 
 OverlayWindow::~OverlayWindow()
@@ -487,7 +494,7 @@ void OverlayWindow::updateCursor(const QPoint& position)
     }
 }
 
-void OverlayWindow::updateCandidate(const QPoint& position, bool force)
+void OverlayWindow::updateCandidate(const QPoint& position, bool force, int budgetMs)
 {
     if (m_state != State::Selecting)
         return;
@@ -499,25 +506,24 @@ void OverlayWindow::updateCandidate(const QPoint& position, bool force)
         }
         return;
     }
-    if (!force && m_candidateClock.elapsed() < 30)
+
+    // 自适应节流：上次查询越慢，下次间隔越大，避免 UIA 调用在事件队列中堆积。
+    // 被跳过时安排一次延迟补查，保证鼠标停在小控件上后能采样到。
+    const qint64 delay = qBound<qint64>(30, m_lastCandidateQueryMs * 2, 150);
+    if (!force && m_candidateClock.elapsed() < delay) {
+        scheduleCandidateQuery();
         return;
+    }
     m_candidateClock.restart();
 
     const QPoint global = mapToGlobal(position);
 
-    // 鼠标仍在当前选区矩形内：保持选择稳定，不重算也不重置
-    // （在小控件内移动鼠标微调框选时不变；force 时照常重算）
-    if (!force && m_hasCandidate && m_candidateIndex < m_candidates.size()
-        && m_candidates.at(m_candidateIndex).rect.contains(global))
-        return;
+    QElapsedTimer queryClock;
+    queryClock.start();
+    const auto candidates = WinWindowQuery::windowCandidates(
+        global, budgetMs, static_cast<quintptr>(winId()));
+    m_lastCandidateQueryMs = queryClock.elapsed();
 
-    // 鼠标移动到新位置：默认候选切回包含鼠标的（面积最小的）容器，覆盖 Tab 的手动选择
-    if (global != m_lastCandidateGlobal) {
-        m_lastCandidateGlobal = global;
-        m_candidateIndex = 0;
-    }
-
-    const auto candidates = WinWindowQuery::windowCandidates(global);
     if (candidates.isEmpty()) {
         if (m_hasCandidate || !m_candidates.isEmpty()) {
             m_hasCandidate = false;
@@ -527,29 +533,64 @@ void OverlayWindow::updateCandidate(const QPoint& position, bool force)
         return;
     }
 
-    // 新候选链和旧的不同：重置索引
-    if (candidates != m_candidates) {
-        m_candidates = candidates;
-        m_candidateIndex = 0;
+    // 默认候选 = 包含鼠标位置、面积最小的候选
+    int smallestIndex = 0;
+    int smallestArea = -1;
+    for (int i = 0; i < candidates.size(); ++i) {
+        const QRect& rect = candidates.at(i).rect;
+        if (!rect.contains(global))
+            continue;
+        const int area = rect.width() * rect.height();
+        if (smallestArea < 0 || area < smallestArea) {
+            smallestArea = area;
+            smallestIndex = i;
+        }
     }
 
-    // 索引越界保护
-    if (m_candidateIndex >= m_candidates.size())
-        m_candidateIndex = 0;
+    // 防回退：查询异常只返回更大的候选（例如浮层挡住 UIA，只剩整窗）时，
+    // 只要鼠标仍在之前选中的小候选内，就保持当前候选；一旦出现更小的候选立即切换。
+    if (m_candidateIndex < m_candidates.size()) {
+        const QRect previous = m_candidates.at(m_candidateIndex).rect;
+        if (!previous.isEmpty() && previous.contains(global)) {
+            const int previousArea = previous.width() * previous.height();
+            if (smallestArea < 0 || previousArea < smallestArea) {
+                m_lastCandidateGlobal = global;
+                return;
+            }
+        }
+    }
+
+    const bool moved = global != m_lastCandidateGlobal;
+    const bool chainChanged = candidates != m_candidates;
+    m_lastCandidateGlobal = global;
+    m_candidates = candidates;
+
+    // 鼠标移动或候选链变化时回到最小候选；否则保留 Tab / 滚轮的手动选择
+    if (moved || chainChanged || m_candidateIndex >= m_candidates.size())
+        m_candidateIndex = (smallestArea >= 0) ? smallestIndex : 0;
 
     const WindowHit& hit = m_candidates.at(m_candidateIndex);
     const QRect rect = hit.rect.translated(-m_snapshot.virtualGeometry.topLeft());
+    const QString title = hit.title.isEmpty() ? hit.className : hit.title;
 
     // 如果 rect 没变且标题没变，就不重绘
-    if (rect == m_candidate && m_hasCandidate
-        && m_candidateTitle == (hit.title.isEmpty() ? hit.className : hit.title)) {
+    if (rect == m_candidate && m_hasCandidate && m_candidateTitle == title)
         return;
-    }
 
     m_candidate = rect.intersected(canvasRect());
     m_hasCandidate = m_candidate.isValid();
-    m_candidateTitle = hit.title.isEmpty() ? hit.className : hit.title;
+    m_candidateTitle = title;
     update();
+}
+
+void OverlayWindow::scheduleCandidateQuery()
+{
+    if (m_state != State::Selecting || !m_candidateTimer)
+        return;
+    if (m_candidateTimer->isActive())
+        return;
+    const qint64 delay = qBound<qint64>(30, m_lastCandidateQueryMs * 2, 150);
+    m_candidateTimer->start(static_cast<int>(delay));
 }
 
 void OverlayWindow::cycleCandidate(int direction)
@@ -1034,8 +1075,8 @@ void OverlayWindow::mouseMoveEvent(QMouseEvent* event)
     }
 
     if (m_state == State::Selecting) {
-        updateCandidate(event->pos());
-        update();
+        update();                 // 先让放大镜/准星跟随鼠标
+        scheduleCandidateQuery(); // 推迟耗时的 UIA 查询
         return;
     }
 

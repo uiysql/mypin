@@ -42,6 +42,9 @@ public:
 
     QString cachePath() const { return m_cachePath; }
     void setCachePath(const QString& path) { m_cachePath = path; }
+    // 图像内容是否与缓存文件不一致（旋转/翻转/灰度后需要重写缓存）
+    bool cacheDirty() const { return m_cacheDirty; }
+    void markCacheSaved() { m_cacheDirty = false; }
 
     PinState state() const { return m_state; }
     QImage image() const { return m_image; }
@@ -107,12 +110,15 @@ private:
     bool isOverText(const QPoint& widgetPos) const;         // 是否悬停在文字行上
     QString collectLinearSelection(int anchor, int end) const;
     QVector<QRectF> selectedCharRects(int anchor, int end) const;
+    QRect selectionBounds(int anchor, int end) const;      // 选区包围盒（用于局部重绘）
+    int rowForCell(int index) const;                       // 扁平单元索引 → 行号
     QString wordTextAtCaret(int caret) const;               // 单击复制所在词块
 
     QImage m_original;
     QImage m_image;
     PinState m_state;
     QString m_cachePath;
+    bool m_cacheDirty = true;
     QPoint m_dragOffset;
     bool m_dragging = false;
     // 边缘拖拽缩放状态

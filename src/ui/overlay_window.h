@@ -13,6 +13,7 @@
 class QButtonGroup;
 class QFrame;
 class QSpinBox;
+class QTimer;
 class QToolButton;
 
 namespace mypin {
@@ -101,7 +102,8 @@ private:
     void clampSelection();
     void updateCursor(const QPoint& position);
 
-    void updateCandidate(const QPoint& position, bool force = false);
+    void updateCandidate(const QPoint& position, bool force = false, int budgetMs = 30);
+    void scheduleCandidateQuery();
     void cycleCandidate(int direction);
     void drawMagnifier(QPainter& painter);
     void drawSelectionChrome(QPainter& painter);
@@ -141,6 +143,8 @@ private:
     QPoint m_mousePos;
     bool m_mouseInside = false;
     QElapsedTimer m_candidateClock;
+    qint64 m_lastCandidateQueryMs = 0; // 上次查询耗时，用于自适应节流
+    QTimer* m_candidateTimer = nullptr; // 鼠标停止后补查（单次触发）
 
     // 智能候选链：从最小 UIA 控件/子窗口到顶层窗口，Tab/滚轮/方向键循环切换
     QVector<WindowHit> m_candidates;

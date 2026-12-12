@@ -1,10 +1,13 @@
 #include "ui/pin_window.h"
 
+#include "infra/logger.h"
+
 #include <QAction>
 #include <QApplication>
 #include <QClipboard>
 #include <QCloseEvent>
 #include <QContextMenuEvent>
+#include <QElapsedTimer>
 #include <QCursor>
 #include <QFocusEvent>
 #include <QGuiApplication>
@@ -22,6 +25,8 @@
 #include <functional>
 
 #include <algorithm>
+
+#include <windows.h>
 
 namespace mypin {
 
@@ -255,6 +260,8 @@ void PinWindow::rebuildSize(const QPoint& anchorGlobal)
 void PinWindow::paintEvent(QPaintEvent* event)
 {
     Q_UNUSED(event)
+    QElapsedTimer paintClock; // 临时诊断：绘制耗时
+    paintClock.start();
     QPainter painter(this);
     painter.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform, true);
 
@@ -291,6 +298,13 @@ void PinWindow::paintEvent(QPaintEvent* event)
             painter.fillRect(r, hi);
         painter.restore();
     }
+
+    painter.end(); // 临时诊断：含最终合成提交，统计整帧耗时
+    const qint64 paintMs = paintClock.elapsed();
+    if (paintMs > 30) {
+        Logger::info(QStringLiteral("pin-paint-slow: %1ms %2x%3")
+                         .arg(paintMs).arg(width()).arg(height()));
+    }
 }
 
 void PinWindow::mousePressEvent(QMouseEvent* event)
@@ -326,12 +340,38 @@ void PinWindow::mousePressEvent(QMouseEvent* event)
         m_selAnchor = cellIndexAt(event->pos());
         m_selEnd = m_selAnchor;
         m_pressPos = event->pos();
-        update();
+        // 此时还没有可见高亮（anchor == end），无需整窗重绘
         event->accept();
         return;
     }
 
-    // 默认：左键按住 → 拖拽窗口
+    // 默认：左键按住 → 拖动窗口。
+    // 逐帧自己 move() 时，半透明置顶窗口每一帧都要重新提交给 DWM 合成，
+    // 拖动开头会明显掉帧；改为交给系统原生拖动（WM_NCLBUTTONDOWN + HTCAPTION），
+    // 由系统直接搬移窗口，始终跟手。
+    if (HWND hwnd = reinterpret_cast<HWND>(winId())) {
+        QElapsedTimer moveClock; // 临时诊断：原生拖动总耗时
+        moveClock.start();
+        setCursor(Qt::ClosedHandCursor);
+        ReleaseCapture();
+        SendMessageW(hwnd, WM_NCLBUTTONDOWN, static_cast<WPARAM>(HTCAPTION), 0);
+        setCursor(Qt::ArrowCursor);
+
+        // 拖动结束：收回到桌面范围内并同步 state.position（系统拖动不会再发 mouseRelease）
+        const QRect fixed = clampToDesktop(geometry());
+        if (fixed != geometry())
+            setGeometry(fixed);
+        const int pad = m_state.shadow ? kShadowPadding : 0;
+        m_state.position = QPoint(fixed.topLeft().x() + pad, fixed.topLeft().y() + pad);
+        Logger::info(QStringLiteral("pin-native-move: %1ms %2x%3 -> %4,%5")
+                         .arg(moveClock.elapsed()).arg(width()).arg(height())
+                         .arg(fixed.x()).arg(fixed.y()));
+        emit changed(this);
+        event->accept();
+        return;
+    }
+
+    // 兜底：拿不到原生窗口句柄时退回手动拖动
     m_dragging = true;
     m_dragOffset = event->globalPos() - frameGeometry().topLeft();
     setCursor(Qt::ClosedHandCursor);
@@ -348,9 +388,13 @@ void PinWindow::mouseMoveEvent(QMouseEvent* event)
 
     if (m_selectingText) {
         const int cell = cellIndexAt(event->pos());
-        if (cell >= 0)
+        if (cell >= 0 && cell != m_selEnd) {
+            // 只重绘旧/新选区包围盒：全屏贴图整窗重绘一帧要几十毫秒，逐帧重绘会积压事件
+            const QRect before = selectionBounds(m_selAnchor, m_selEnd);
             m_selEnd = cell;
-        update();
+            const QRect after = selectionBounds(m_selAnchor, m_selEnd);
+            update(before.united(after).adjusted(-2, -2, 2, 2));
+        }
         event->accept();
         return;
     }
@@ -400,6 +444,7 @@ void PinWindow::mouseReleaseEvent(QMouseEvent* event)
     }
 
     if (m_selectingText) {
+        const QRect dirty = selectionBounds(m_selAnchor, m_selEnd);
         m_selectingText = false;
         QString text;
         const bool dragged = (event->pos() - m_pressPos).manhattanLength() >= 3;
@@ -413,7 +458,7 @@ void PinWindow::mouseReleaseEvent(QMouseEvent* event)
         }
         m_selAnchor = -1;
         m_selEnd = -1;
-        update();
+        update(dirty.adjusted(-2, -2, 2, 2));
         event->accept();
         return;
     }
@@ -670,6 +715,7 @@ void PinWindow::transformImage(int rotation, bool flipH, bool flipV, bool graysc
 
     m_image = image;
     m_image.setDevicePixelRatio(m_original.devicePixelRatio());
+    m_cacheDirty = true;
     rebuildSize(QPoint());  // 内部已正确处理 state.position = 图像左上角
     update();
     emit changed(this);
@@ -678,6 +724,7 @@ void PinWindow::transformImage(int rotation, bool flipH, bool flipV, bool graysc
 void PinWindow::resetImage()
 {
     m_image = m_original;
+    m_cacheDirty = true;
     rebuildSize(QPoint());
     update();
     emit changed(this);
@@ -792,11 +839,15 @@ void PinWindow::resizeFromDrag(const QPoint& globalPos)
 
 void PinWindow::setOcrWords(const QVector<OcrWord>& words)
 {
+    QElapsedTimer clock; // 临时诊断：OCR 文字层写入耗时
+    clock.start();
     m_ocrWords = words;
     m_rowsDirty = true;
     m_selAnchor = -1;
     m_selEnd = -1;
     update();
+    Logger::info(QStringLiteral("pin-ocr-words: %1 words, %2ms")
+                     .arg(words.size()).arg(clock.elapsed()));
 }
 
 QRectF PinWindow::mapImageRect(const QRect& box) const
@@ -1037,9 +1088,9 @@ QString PinWindow::collectLinearSelection(int anchor, int end) const
     int prevWord = -1;
     const QRectF* prevRect = nullptr;
     for (int i = lo; i <= hi; ++i) {
-        int row = 0;
-        while (row + 1 < m_rowOffsets.size() && m_rowOffsets[row + 1] <= i)
-            ++row;
+        const int row = rowForCell(i);
+        if (row < 0)
+            continue;
         const int local = i - m_rowOffsets[row];
         if (local < 0 || local >= m_rows[row].size())
             continue;
@@ -1074,9 +1125,9 @@ QVector<QRectF> PinWindow::selectedCharRects(int anchor, int end) const
     if (lo < 0 || m_totalCells == 0 || hi >= m_totalCells || lo > hi)
         return rects;
     for (int i = lo; i <= hi; ++i) {
-        int row = 0;
-        while (row + 1 < m_rowOffsets.size() && m_rowOffsets[row + 1] <= i)
-            ++row;
+        const int row = rowForCell(i);
+        if (row < 0)
+            continue;
         const int local = i - m_rowOffsets[row];
         if (local >= 0 && local < m_rows[row].size())
             rects.append(m_rows[row][local].rect);
@@ -1084,14 +1135,46 @@ QVector<QRectF> PinWindow::selectedCharRects(int anchor, int end) const
     return rects;
 }
 
+QRect PinWindow::selectionBounds(int anchor, int end) const
+{
+    ensureRows();
+    const int lo = qMin(anchor, end);
+    const int hi = qMax(anchor, end);
+    if (lo < 0 || m_totalCells == 0 || hi >= m_totalCells || lo > hi)
+        return QRect();
+
+    QRectF bounds;
+    bool first = true;
+    for (int i = lo; i <= hi; ++i) {
+        const int row = rowForCell(i);
+        if (row < 0)
+            continue;
+        const int local = i - m_rowOffsets[row];
+        if (local < 0 || local >= m_rows[row].size())
+            continue;
+        bounds = first ? m_rows[row][local].rect : bounds.united(m_rows[row][local].rect);
+        first = false;
+    }
+    return first ? QRect() : bounds.toAlignedRect();
+}
+
+int PinWindow::rowForCell(int index) const
+{
+    if (m_rowOffsets.isEmpty())
+        return -1;
+    const auto it = std::upper_bound(m_rowOffsets.begin(), m_rowOffsets.end(), index);
+    const int row = static_cast<int>(it - m_rowOffsets.begin()) - 1;
+    return row >= 0 ? row : -1;
+}
+
 QString PinWindow::wordTextAtCaret(int caret) const
 {
     ensureRows();
     if (caret < 0 || m_totalCells == 0 || caret >= m_totalCells)
         return QString();
-    int row = 0;
-    while (row + 1 < m_rowOffsets.size() && m_rowOffsets[row + 1] <= caret)
-        ++row;
+    const int row = rowForCell(caret);
+    if (row < 0)
+        return QString();
     const int local = caret - m_rowOffsets[row];
     if (local < 0 || local >= m_rows[row].size())
         return QString();
