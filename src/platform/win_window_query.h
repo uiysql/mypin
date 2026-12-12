@@ -35,8 +35,10 @@ public:
     // 上层可循环切换找到最想要的选区范围。
     // budgetMs：整次查询的时间预算；excludeWindow：截图浮层窗口，
     // 查询期间会临时设置为点击穿透，避免遮挡 UIA 命中测试。
+    // truncated：可选输出，true 表示查询被时间预算截断（可能没钻到真正的控件）。
     static QVector<WindowHit> windowCandidates(const QPoint& globalLogical, int budgetMs = 30,
-                                               quintptr excludeWindow = 0);
+                                               quintptr excludeWindow = 0,
+                                               bool* truncated = nullptr);
 
     static QRect activeWindowRect();
 };

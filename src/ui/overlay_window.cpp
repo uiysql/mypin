@@ -38,6 +38,12 @@ namespace mypin {
 
 namespace {
 
+// 停稳补查：鼠标静默超过该时长视为已停住
+constexpr int kSettleRestMs = 40;
+// 停稳补查的时间预算（移动中保持较小预算，避免阻塞放大镜）
+constexpr int kSettleQueryBudgetMs = 150;
+constexpr int kSettleMoveBudgetMs = 50;
+
 QPointF clampPoint(const QRect& area, const QPointF& point)
 {
     return QPointF(qBound(area.left(), qRound(point.x()), area.right()),
@@ -70,11 +76,25 @@ OverlayWindow::OverlayWindow(const CaptureSnapshot& snapshot, Config* config, QW
     });
 
     m_candidateClock.start();
+    m_moveClock.start();
 
     m_candidateTimer = new QTimer(this);
     m_candidateTimer->setSingleShot(true);
     connect(m_candidateTimer, &QTimer::timeout, this, [this]() {
-        updateCandidate(m_mousePos, false, 50);
+        if (m_dragMode != DragMode::None) // 拖动选区期间不做耗时查询
+            return;
+        // 鼠标还在移动时保持小预算，避免阻塞放大镜；停稳后才放宽预算补查。
+        const bool atRest = m_moveClock.elapsed() >= kSettleRestMs;
+        const int budget = atRest ? kSettleQueryBudgetMs : kSettleMoveBudgetMs;
+        const QPoint settled = m_mousePos;
+        const bool queried = updateCandidate(settled, false, budget);
+        // 预算被截断（只钻到容器/窗口层）且鼠标没动：再补查一次，
+        // 等价于点击时“按下 + 抬起”的第二次强制查询，利用已预热的 UIA/MSAA 缓存钻到小控件。
+        if (atRest && queried && m_settleRetryLeft > 0 && m_state == State::Selecting
+            && m_mousePos == settled && m_lastQueryTruncated) {
+            --m_settleRetryLeft;
+            updateCandidate(settled, true, kSettleQueryBudgetMs);
+        }
     });
 }
 
@@ -494,17 +514,17 @@ void OverlayWindow::updateCursor(const QPoint& position)
     }
 }
 
-void OverlayWindow::updateCandidate(const QPoint& position, bool force, int budgetMs)
+bool OverlayWindow::updateCandidate(const QPoint& position, bool force, int budgetMs)
 {
     if (m_state != State::Selecting)
-        return;
+        return false;
     if (!m_config->getBool(cfg::kSmartSelection, true)) {
         if (m_hasCandidate) {
             m_hasCandidate = false;
             m_candidates.clear();
             update();
         }
-        return;
+        return false;
     }
 
     // 自适应节流：上次查询越慢，下次间隔越大，避免 UIA 调用在事件队列中堆积。
@@ -512,7 +532,7 @@ void OverlayWindow::updateCandidate(const QPoint& position, bool force, int budg
     const qint64 delay = qBound<qint64>(30, m_lastCandidateQueryMs * 2, 150);
     if (!force && m_candidateClock.elapsed() < delay) {
         scheduleCandidateQuery();
-        return;
+        return false;
     }
     m_candidateClock.restart();
 
@@ -520,9 +540,11 @@ void OverlayWindow::updateCandidate(const QPoint& position, bool force, int budg
 
     QElapsedTimer queryClock;
     queryClock.start();
+    bool truncated = false;
     const auto candidates = WinWindowQuery::windowCandidates(
-        global, budgetMs, static_cast<quintptr>(winId()));
+        global, budgetMs, static_cast<quintptr>(winId()), &truncated);
     m_lastCandidateQueryMs = queryClock.elapsed();
+    m_lastQueryTruncated = truncated;
 
     if (candidates.isEmpty()) {
         if (m_hasCandidate || !m_candidates.isEmpty()) {
@@ -530,7 +552,7 @@ void OverlayWindow::updateCandidate(const QPoint& position, bool force, int budg
             m_candidates.clear();
             update();
         }
-        return;
+        return true;
     }
 
     // 默认候选 = 包含鼠标位置、面积最小的候选
@@ -555,7 +577,7 @@ void OverlayWindow::updateCandidate(const QPoint& position, bool force, int budg
             const int previousArea = previous.width() * previous.height();
             if (smallestArea < 0 || previousArea < smallestArea) {
                 m_lastCandidateGlobal = global;
-                return;
+                return true;
             }
         }
     }
@@ -575,12 +597,13 @@ void OverlayWindow::updateCandidate(const QPoint& position, bool force, int budg
 
     // 如果 rect 没变且标题没变，就不重绘
     if (rect == m_candidate && m_hasCandidate && m_candidateTitle == title)
-        return;
+        return true;
 
     m_candidate = rect.intersected(canvasRect());
     m_hasCandidate = m_candidate.isValid();
     m_candidateTitle = title;
     update();
+    return true;
 }
 
 void OverlayWindow::scheduleCandidateQuery()
@@ -1075,6 +1098,8 @@ void OverlayWindow::mouseMoveEvent(QMouseEvent* event)
     }
 
     if (m_state == State::Selecting) {
+        m_moveClock.restart();
+        m_settleRetryLeft = 1;
         update();                 // 先让放大镜/准星跟随鼠标
         scheduleCandidateQuery(); // 推迟耗时的 UIA 查询
         return;

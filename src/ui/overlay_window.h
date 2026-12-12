@@ -102,7 +102,8 @@ private:
     void clampSelection();
     void updateCursor(const QPoint& position);
 
-    void updateCandidate(const QPoint& position, bool force = false, int budgetMs = 30);
+    // 执行一次候选查询；返回 false 表示被节流跳过或当前不在选区状态。
+    bool updateCandidate(const QPoint& position, bool force = false, int budgetMs = 30);
     void scheduleCandidateQuery();
     void cycleCandidate(int direction);
     void drawMagnifier(QPainter& painter);
@@ -145,6 +146,9 @@ private:
     QElapsedTimer m_candidateClock;
     qint64 m_lastCandidateQueryMs = 0; // 上次查询耗时，用于自适应节流
     QTimer* m_candidateTimer = nullptr; // 鼠标停止后补查（单次触发）
+    QElapsedTimer m_moveClock;          // 最近一次鼠标移动时间，用于判断是否已停稳
+    bool m_lastQueryTruncated = false;  // 上次查询是否被时间预算截断
+    int m_settleRetryLeft = 1;          // 停稳补查仍被截断时，允许再补查的次数
 
     // 智能候选链：从最小 UIA 控件/子窗口到顶层窗口，Tab/滚轮/方向键循环切换
     QVector<WindowHit> m_candidates;

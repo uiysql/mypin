@@ -519,6 +519,26 @@ void collectUiaFromHwnd(IUIAutomationTreeWalker* walker, HWND hwnd, const QPoint
     element->Release();
 }
 
+// 命中测试穿透：仅 WS_EX_TRANSPARENT 对顶层窗口无效（实测 WindowFromPoint / UIA 仍命中自己），
+// 必须同时是分层窗口（WS_EX_LAYERED | WS_EX_TRANSPARENT）才会被点击穿透。
+// 分层窗口默认 alpha 为 0，需显式设为 255 保持浮层完全不透明，避免查询瞬间闪一下。
+void setOverlayPassthrough(HWND hwnd, LONG_PTR savedExStyle, bool enabled)
+{
+    LONG_PTR exStyle = savedExStyle;
+    if (enabled) {
+        exStyle |= WS_EX_TRANSPARENT;
+        if ((savedExStyle & WS_EX_LAYERED) == 0)
+            exStyle |= WS_EX_LAYERED;
+    }
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, exStyle);
+    if (enabled && (savedExStyle & WS_EX_LAYERED) == 0)
+        SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+    // 样式变更后需要一次 SWP_FRAMECHANGED 才会刷新命中测试
+    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE
+                     | SWP_NOREDRAW | SWP_FRAMECHANGED);
+}
+
 // 调用 ElementFromPoint 前让截图浮层临时点击穿透，直接命中浮层下面的真实控件
 HRESULT elementFromPointIgnoringOverlay(IUIAutomation* automation, HWND excludeHwnd,
                                         const POINT& pt, IUIAutomationElement** out)
@@ -532,7 +552,7 @@ HRESULT elementFromPointIgnoringOverlay(IUIAutomation* automation, HWND excludeH
     if (excludeHwnd && IsWindow(excludeHwnd)) {
         savedExStyle = GetWindowLongPtrW(excludeHwnd, GWL_EXSTYLE);
         if ((savedExStyle & WS_EX_TRANSPARENT) == 0) {
-            SetWindowLongPtrW(excludeHwnd, GWL_EXSTYLE, savedExStyle | WS_EX_TRANSPARENT);
+            setOverlayPassthrough(excludeHwnd, savedExStyle, true);
             changed = true;
         }
     }
@@ -541,7 +561,7 @@ HRESULT elementFromPointIgnoringOverlay(IUIAutomation* automation, HWND excludeH
     const HRESULT hr = automation->ElementFromPoint(pt, out);
 
     if (changed)
-        SetWindowLongPtrW(excludeHwnd, GWL_EXSTYLE, savedExStyle);
+        setOverlayPassthrough(excludeHwnd, savedExStyle, false);
     return hr;
 }
 
@@ -846,9 +866,12 @@ void collectUiaCandidates(const QPoint& physical, const QRect& windowPhysical,
 } // namespace
 
 QVector<WindowHit> WinWindowQuery::windowCandidates(const QPoint& globalLogical, int budgetMs,
-                                                    quintptr excludeWindow)
+                                                    quintptr excludeWindow, bool* truncated)
 {
     QVector<WindowHit> candidates;
+
+    if (truncated)
+        *truncated = false;
 
     QueryContext ctx;
     ctx.budgetMs = qBound(10, budgetMs, 200);
@@ -1003,6 +1026,10 @@ QVector<WindowHit> WinWindowQuery::windowCandidates(const QPoint& globalLogical,
                          .arg(topHit.rect.width()).arg(topHit.rect.height())
                          .arg(ctx.debug.isEmpty() ? QStringLiteral("-") : ctx.debug));
     }
+
+    // 查询被时间预算截断时，上层可以据此再补查一次（预算耗尽意味着可能没钻到真正的控件）
+    if (truncated)
+        *truncated = ctx.expired();
 
     return candidates;
 }
